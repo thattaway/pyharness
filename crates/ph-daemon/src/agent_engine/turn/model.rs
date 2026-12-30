@@ -35,6 +35,101 @@ impl AgentSessionEngine {
                 };
             }
         };
+        // A model with no usable key (never signed in, or a sign-in that no
+        // longer yields a key) would fail this turn: move the session, as a
+        // recorded model change, to the model the startup chain picks (saved
+        // default, featured default, first available) among those whose own
+        // key resolves and the allowlist admits. With none, or with a key the
+        // session pins itself, the run reports the sign-in error as before.
+        let needs_usable_model = self.config.faux_script.is_none()
+            && self.current_selection().api_key.is_none()
+            && self.armed_image_route().is_none()
+            && self.resolve_request_api_key(&model).is_none();
+        let usable_model = needs_usable_model
+            .then(|| {
+                let auth = ph_core::auth::AuthStorage::create(&self.config.agent_dir);
+                let mut registry = ph_core::models::ModelRegistry::create(
+                    auth,
+                    self.config.agent_dir.join("models.json"),
+                );
+                registry.load_private_authorization_from_cache();
+                let allowlist = crate::model_allowlist::load(&self.cwd(), &self.config.agent_dir);
+                let available: Vec<ph_types::ai::Model> = registry
+                    .get_available()
+                    .into_iter()
+                    .filter(|candidate| candidate.provider != model.provider)
+                    .cloned()
+                    .collect();
+                // One key lookup per provider: its models share the key.
+                let mut has_key = std::collections::HashMap::<String, bool>::new();
+                let usable: Vec<ph_types::ai::Model> = available
+                    .into_iter()
+                    .filter(|candidate| {
+                        let selector = format!("{}/{}", candidate.provider, candidate.id);
+                        crate::model_allowlist::assert_allowed(&allowlist, &selector).is_ok()
+                    })
+                    .filter(|candidate| {
+                        *has_key
+                            .entry(candidate.provider.clone())
+                            .or_insert_with(|| {
+                                registry
+                                    .get_api_key_and_headers(candidate, candidate.headers.as_ref())
+                                    .api_key
+                                    .is_some()
+                            })
+                    })
+                    .collect();
+                let settings =
+                    ph_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
+                ph_core::models::find_initial_model(&ph_core::models::InitialModelOptions {
+                    cli_provider: None,
+                    cli_model: None,
+                    scoped_models: &[],
+                    is_continuing: false,
+                    default_provider: settings.get_default_provider(),
+                    default_model_id: settings.get_default_model(),
+                    all_models: &usable,
+                    available_models: &usable,
+                })
+            })
+            .flatten();
+        // The switch records the durable `model_change` row and moves the
+        // agent; a refused switch (the allowlist) keeps the session's model.
+        let switched_to = usable_model.filter(|usable| {
+            crate::engine::SessionEngine::switch_model(
+                self,
+                crate::engine::EngineModelSelection {
+                    provider: Some(usable.provider.clone()),
+                    model: Some(usable.id.clone()),
+                    ..Default::default()
+                },
+            )
+        });
+        let model = if let Some(usable) = switched_to {
+            eprintln!(
+                "Model {}/{} has no usable API key. Switched to {}/{}",
+                model.provider, model.id, usable.provider, usable.id
+            );
+            if !emit(EngineEvent::ModelChange(
+                ph_types::session::ModelChangeEntry {
+                    provider: usable.provider,
+                    model_id: usable.id,
+                },
+            )) {
+                return TurnResult::Aborted;
+            }
+            match self.resolve_model() {
+                Ok(model) => model,
+                Err(error) => {
+                    return TurnResult::Error {
+                        error: error.to_string(),
+                        assistant: None,
+                    };
+                }
+            }
+        } else {
+            model
+        };
         // The preflight validates the model SERVING the run: a model whose
         // provider has no configured credential fails the run before the
         // provider request, with the login-guidance message — a routed

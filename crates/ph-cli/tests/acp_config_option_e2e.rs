@@ -458,3 +458,154 @@ fn acp_daemon_attached_config_option_pickers() {
     drop(client);
     shutdown_sandboxed_daemon(&socket);
 }
+
+/// A session whose model has no usable key (here a provider whose key
+/// command yields nothing, like an expired sign-in) moves at its first turn
+/// to the saved default model, whose key resolves, and the turn runs there
+/// instead of failing with the provider's "No API key" error.
+#[test]
+fn acp_turn_moves_a_model_without_a_usable_key_to_the_default_model() {
+    const REPLY: &str = "Answered by the keyed model.";
+    // The keyed provider: one OpenAI-compatible streamed completion per
+    // connection.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = std::io::Read::read_exact(&mut reader, &mut body);
+            let chunk = |delta: Value, finish: Value| {
+                let chunk = json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "keyed-model",
+                    "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+                });
+                format!("data: {chunk}\n\n")
+            };
+            let events = [
+                chunk(json!({ "role": "assistant", "content": REPLY }), Value::Null),
+                chunk(json!({}), json!("stop")),
+                "data: [DONE]\n\n".to_string(),
+            ]
+            .concat();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                events.len()
+            );
+        }
+    });
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    let agent_dir = home.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let model = |id: &str| json!({ "id": id, "name": id, "contextWindow": 128_000, "maxTokens": 4_096 });
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "keyless": {
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "apiKey": "!false",
+                    "api": "openai-completions",
+                    "models": [model("keyless-model")],
+                },
+                "keyed": {
+                    "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+                    "apiKey": "sk-keyed",
+                    "api": "openai-completions",
+                    "models": [model("keyed-model")],
+                },
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "defaultProvider": "keyed", "defaultModel": "keyed-model" }).to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pyharness"))
+        .args([
+            "--mode",
+            "acp",
+            "--no-session",
+            "--provider",
+            "keyless",
+            "--model",
+            "keyless-model",
+            "--daemon-socket",
+            socket.to_str().unwrap(),
+        ])
+        .env("HOME", home.path())
+        .env("PYHARNESS_CODING_AGENT_DIR", &agent_dir)
+        .env("PI_OFFLINE", "1")
+        .env(
+            ph_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
+            "15000",
+        )
+        .current_dir(home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("binary present");
+    let stdin = child.stdin.take().expect("stdin piped");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = AcpChild {
+        child,
+        stdin,
+        lines: rx,
+        next_id: 0,
+        _home: home,
+    };
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let (new_response, _) = client.wait_response(new, TIMEOUT);
+    assert_eq!(
+        new_response["result"]["configOptions"][0]["currentValue"],
+        r#"["keyless","keyless-model"]"#,
+        "the session starts on the flagged model: {new_response}"
+    );
+    let session_id = new_response["result"]["sessionId"].as_str().unwrap().to_string();
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "hello" }] }),
+    );
+    let (prompt_response, notifications) = client.wait_response(prompt, Duration::from_mins(2));
+    assert_eq!(
+        prompt_response["result"]["stopReason"], "end_turn",
+        "the turn runs instead of failing: {prompt_response}"
+    );
+    let reply: String = notifications
+        .iter()
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(reply, REPLY, "the keyed model answered: {notifications:?}");
+    drop(client);
+    shutdown_sandboxed_daemon(&socket);
+}
